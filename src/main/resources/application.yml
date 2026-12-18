@@ -1,0 +1,109 @@
+server:
+  port: 8080
+  shutdown: graceful # Не обрывает активные HTTP-запросы и транзакции при SIGTERM (k8s rollout)
+
+spring:
+  application:
+    name: payment-outbox-service
+
+  lifecycle:
+    timeout-per-shutdown-phase: 30s # Сколько ждем завершения текущих запросов и Outbox-поллера
+
+  threads:
+    virtual:
+      enabled: true # Включает Virtual Threads (Java 25, без пининга на synchronized) для Tomcat, @Scheduled и RestClient
+
+  datasource:
+    url: jdbc:postgresql://localhost:5432/payment_db
+    username: payment_user
+    password: payment_password
+    hikari:
+      maximum-pool-size: 10           # В Postgres оптимум небольшой (10-20), виртуальные потоки не должны плодить коннекты
+      minimum-idle: 5
+      connection-timeout: 3000        # Fail-fast за 3с (по умолчанию 30с — вешает всё при падении БД)
+      leak-detection-threshold: 5000  # В лог упадет stacktrace, если кто-то держит коннект > 5с (например, HTTP в TX!)
+
+  jpa:
+    open-in-view: false               # CRITICAL: отключаем OSIV, чтобы коннект к БД не держался весь HTTP-запрос
+    hibernate:
+      ddl-auto: validate              # Схемой управляет только Flyway; Hibernate лишь проверяет соответствие
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    validate-on-migrate: true
+
+  kafka:
+    bootstrap-servers: localhost:9092
+    producer:
+      acks: all                       # Zero data loss: ждем подтверждения от лидера и всех ISR-реплик
+      retries: 2147483647             # Бесконечные ретраи (реально ограничены delivery.timeout.ms)
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer # В Outbox payload уже готовый JSON
+      properties:
+        enable.idempotence: true      # Защита от дублей при сетевых ретраях продюсера
+        max.in.flight.requests.per.connection: 5 # Максимум для сохранения порядка при enable.idempotence=true
+        delivery.timeout.ms: 5000     # Общий потолок времени на отправку одного батча (мс)
+        request.timeout.ms: 2000
+        linger.ms: 5                  # Небольшая задержка для батчинга сообщений
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus,circuitbreakers
+  endpoint:
+    health:
+      show-details: always
+      probes:
+        enabled: true                 # /actuator/health/liveness и /readiness для Kubernetes
+  health:
+    circuitbreakers:
+      enabled: true
+
+springdoc:
+  api-docs:
+    version: openapi_3_1
+  swagger-ui:
+    path: /swagger-ui.html
+
+# Кастомные настройки нашего приложения
+app:
+  fraud-client:
+    base-url: http://localhost:8089
+    connect-timeout: 500ms
+    read-timeout: 1500ms
+  outbox:
+    poll-interval-ms: 500
+    batch-size: 50
+    max-retries: 5
+
+# Конфигурация Resilience4j для внешнего антифрода
+resilience4j:
+  circuitbreaker:
+    instances:
+      fraudCheck:
+        register-health-indicator: true
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        failure-rate-threshold: 50    # Открываем рубильник при >= 50% ошибок
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 3
+  retry:
+    instances:
+      fraudCheck:
+        max-attempts: 2               # 1 основной вызов + 1 быстрый ретрай
+        wait-duration: 200ms
+        retry-exceptions:
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpServerErrorException
+  bulkhead:
+    instances:
+      fraudCheck:
+        max-concurrent-calls: 20      # Ограничиваем параллелизм виртуальных потоков, чтобы не положить антифрод
+        max-wait-duration: 100ms
